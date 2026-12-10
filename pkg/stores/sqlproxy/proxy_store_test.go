@@ -19,6 +19,7 @@ import (
 	"github.com/rancher/steve/pkg/attributes"
 	"github.com/rancher/steve/pkg/client"
 	"github.com/rancher/steve/pkg/resources/common"
+	"github.com/rancher/steve/pkg/resources/ownership"
 	"github.com/rancher/steve/pkg/sqlcache/informer"
 	"github.com/rancher/steve/pkg/sqlcache/informer/factory"
 	"github.com/rancher/steve/pkg/sqlcache/partition"
@@ -49,7 +50,8 @@ import (
 	clientgotesting "k8s.io/client-go/testing"
 )
 
-//go:generate go tool -modfile ../../../gotools/mockgen/go.mod mockgen --build_flags=--mod=mod -package sqlproxy -destination ./proxy_mocks_test.go github.com/rancher/steve/pkg/stores/sqlproxy Cache,ClientGetter,CacheFactory,SchemaColumnSetter,RelationshipNotifier,TransformBuilder,SchemaCollection
+//go:generate go tool -modfile ../../../gotools/mockgen/go.mod mockgen --build_flags=--mod=mod -package sqlproxy -destination ./proxy_mocks_test.go github.com/rancher/steve/pkg/stores/sqlproxy Cache,CacheFactory,SchemaColumnSetter,RelationshipNotifier,TransformBuilder,SchemaCollection
+//go:generate go tool -modfile ../../../gotools/mockgen/go.mod mockgen --build_flags=--mod=mod -package sqlproxy -destination ./client_mocks_test.go github.com/rancher/steve/pkg/client ClientGetter
 //go:generate go tool -modfile ../../../gotools/mockgen/go.mod mockgen --build_flags=--mod=mod -package sqlproxy -destination ./sql_informer_mocks_test.go github.com/rancher/steve/pkg/sqlcache/informer ByOptionsLister
 //go:generate go tool -modfile ../../../gotools/mockgen/go.mod mockgen --build_flags=--mod=mod -package sqlproxy -destination ./dynamic_mocks_test.go k8s.io/client-go/dynamic ResourceInterface
 
@@ -109,12 +111,14 @@ func TestNewProxyStore(t *testing.T) {
 			cg.EXPECT().TableAdminClient(nil, nsSchema, "", &WarningBuffer{}).Return(ri, nil)
 			idField := &informer.JSONPathField{Path: []string{"id"}}
 			stateField := &informer.JSONPathField{Path: []string{"metadata", "state", "name"}}
+			descriptionField := &informer.JSONPathField{Path: []string{"metadata", "annotations", "field.cattle.io/description"}}
 			displayField := &informer.JSONPathField{Path: []string{"spec", "displayName"}}
 			cf.EXPECT().CacheFor(context.Background(),
 				map[string]informer.IndexedField{
-					idField.ColumnName():      idField,
-					stateField.ColumnName():   stateField,
-					displayField.ColumnName(): displayField,
+					idField.ColumnName():          idField,
+					stateField.ColumnName():       stateField,
+					descriptionField.ColumnName(): descriptionField,
+					displayField.ColumnName():     displayField,
 				},
 				gomock.Any(),
 				gomock.Any(),
@@ -247,12 +251,14 @@ func TestNewProxyStore(t *testing.T) {
 			cg.EXPECT().TableAdminClient(nil, nsSchema, "", &WarningBuffer{}).Return(ri, nil)
 			idField := &informer.JSONPathField{Path: []string{"id"}}
 			stateField := &informer.JSONPathField{Path: []string{"metadata", "state", "name"}}
+			descriptionField := &informer.JSONPathField{Path: []string{"metadata", "annotations", "field.cattle.io/description"}}
 			displayField := &informer.JSONPathField{Path: []string{"spec", "displayName"}}
 			cf.EXPECT().CacheFor(context.Background(),
 				map[string]informer.IndexedField{
-					idField.ColumnName():      idField,
-					stateField.ColumnName():   stateField,
-					displayField.ColumnName(): displayField,
+					idField.ColumnName():          idField,
+					stateField.ColumnName():       stateField,
+					descriptionField.ColumnName(): descriptionField,
+					displayField.ColumnName():     displayField,
 				},
 				gomock.Any(),
 				gomock.Any(),
@@ -366,12 +372,14 @@ func TestListByPartitions(t *testing.T) {
 			someField := &informer.JSONPathField{Path: []string{"some", "field"}}
 			idField := &informer.JSONPathField{Path: []string{"id"}}
 			stateField := &informer.JSONPathField{Path: []string{"metadata", "state", "name"}}
+			descriptionField := &informer.JSONPathField{Path: []string{"metadata", "annotations", "field.cattle.io/description"}}
 			cf.EXPECT().CacheFor(gomock.Cond(isDerivedContext),
 				map[string]informer.IndexedField{
-					someField.ColumnName():  someField,
-					idField.ColumnName():    idField,
-					stateField.ColumnName(): stateField,
-					gvkField.ColumnName():   gvkField,
+					someField.ColumnName():        someField,
+					idField.ColumnName():          idField,
+					stateField.ColumnName():       stateField,
+					descriptionField.ColumnName(): descriptionField,
+					gvkField.ColumnName():         gvkField,
 				},
 				gomock.Any(),
 				gomock.Any(),
@@ -541,12 +549,14 @@ func TestListByPartitions(t *testing.T) {
 			someField := &informer.JSONPathField{Path: []string{"some", "field"}}
 			idField := &informer.JSONPathField{Path: []string{"id"}}
 			stateField := &informer.JSONPathField{Path: []string{"metadata", "state", "name"}}
+			descriptionField := &informer.JSONPathField{Path: []string{"metadata", "annotations", "field.cattle.io/description"}}
 			cf.EXPECT().CacheFor(gomock.Cond(isDerivedContext),
 				map[string]informer.IndexedField{
-					someField.ColumnName():  someField,
-					idField.ColumnName():    idField,
-					stateField.ColumnName(): stateField,
-					gvkField.ColumnName():   gvkField,
+					someField.ColumnName():        someField,
+					idField.ColumnName():          idField,
+					stateField.ColumnName():       stateField,
+					descriptionField.ColumnName(): descriptionField,
+					gvkField.ColumnName():         gvkField,
 				},
 				gomock.Any(),
 				gomock.Any(),
@@ -638,12 +648,14 @@ func TestListByPartitions(t *testing.T) {
 			someField := &informer.JSONPathField{Path: []string{"some", "field"}}
 			idField := &informer.JSONPathField{Path: []string{"id"}}
 			stateField := &informer.JSONPathField{Path: []string{"metadata", "state", "name"}}
+			descriptionField := &informer.JSONPathField{Path: []string{"metadata", "annotations", "field.cattle.io/description"}}
 			cf.EXPECT().CacheFor(gomock.Cond(isDerivedContext),
 				map[string]informer.IndexedField{
-					someField.ColumnName():  someField,
-					idField.ColumnName():    idField,
-					stateField.ColumnName(): stateField,
-					gvkField.ColumnName():   gvkField,
+					someField.ColumnName():        someField,
+					idField.ColumnName():          idField,
+					stateField.ColumnName():       stateField,
+					descriptionField.ColumnName(): descriptionField,
+					gvkField.ColumnName():         gvkField,
 				},
 				gomock.Any(),
 				gomock.Any(),
@@ -733,12 +745,14 @@ func TestListByPartitions(t *testing.T) {
 			someField := &informer.JSONPathField{Path: []string{"some", "field"}}
 			idField := &informer.JSONPathField{Path: []string{"id"}}
 			stateField := &informer.JSONPathField{Path: []string{"metadata", "state", "name"}}
+			descriptionField := &informer.JSONPathField{Path: []string{"metadata", "annotations", "field.cattle.io/description"}}
 			cf.EXPECT().CacheFor(gomock.Cond(isDerivedContext),
 				map[string]informer.IndexedField{
-					someField.ColumnName():  someField,
-					idField.ColumnName():    idField,
-					stateField.ColumnName(): stateField,
-					gvkField.ColumnName():   gvkField,
+					someField.ColumnName():        someField,
+					idField.ColumnName():          idField,
+					stateField.ColumnName():       stateField,
+					descriptionField.ColumnName(): descriptionField,
+					gvkField.ColumnName():         gvkField,
 				},
 				gomock.Any(),
 				gomock.Any(),
@@ -928,6 +942,101 @@ func TestAugmentRelationships(t *testing.T) {
 			assert.Nil(t, err)
 		},
 	})
+	tests = append(tests, testCase{
+		description: "Replica sets get augmented.",
+		test: func(t *testing.T) {
+			nsi := &factory.Cache{
+				ByOptionsLister: NewMockByOptionsLister(gomock.NewController(t)),
+			}
+			cg := NewMockClientGetter(gomock.NewController(t))
+			cf := NewMockCacheFactory(gomock.NewController(t))
+			bloi := NewMockByOptionsLister(gomock.NewController(t))
+			tb := NewMockTransformBuilder(gomock.NewController(t))
+			inf := &informer.Informer{
+				ByOptionsLister: bloi,
+			}
+			c := &factory.Cache{
+				ByOptionsLister: inf,
+			}
+			s := &Store{
+				ctx:              context.Background(),
+				namespaceCache:   nsi,
+				clientGetter:     cg,
+				cacheFactory:     cf,
+				transformBuilder: tb,
+			}
+			podSchema := &types.APISchema{
+				Schema: &schemas.Schema{
+					Attributes: map[string]interface{}{
+						"version":    "v1",
+						"kind":       "Pod",
+						"group":      "",
+						"namespaced": true,
+						"verbs":      []string{"list", "watch"},
+					},
+					ResourceMethods: []string{"GET"},
+				},
+			}
+			apiSchemas := &types.APISchemas{
+				Schemas: map[string]*types.APISchema{
+					"pod": podSchema,
+				},
+			}
+			apiOp := &types.APIRequest{
+				Request: &http.Request{
+					URL: &url.URL{},
+				},
+				Schemas: apiSchemas,
+			}
+			originalItems := []unstructured.Unstructured{
+				unstructured.Unstructured{
+					Object: map[string]interface{}{
+						"kind": "ReplicaSet",
+						"metadata": map[string]interface{}{
+							"name": "fuji",
+						},
+						"data": map[string]interface{}{
+							"color": "pink",
+						},
+					},
+				},
+			}
+			originalList := unstructured.UnstructuredList{
+				Items: originalItems,
+			}
+			augmentedList := unstructured.UnstructuredList{
+				Items: make([]unstructured.Unstructured, len(originalItems), len(originalItems)),
+			}
+			gvk := schema2.GroupVersionKind{
+				Group:   "apps",
+				Version: "v1",
+				Kind:    "ReplicaSet",
+			}
+			podGVK := schema2.GroupVersionKind{
+				Group:   "",
+				Version: "v1",
+				Kind:    "Pod",
+			}
+			ctx := context.Background()
+
+			copy(augmentedList.Items, originalItems)
+			cg.EXPECT().TableAdminClient(apiOp, podSchema, "", &WarningBuffer{}).Return(nil, nil)
+			cf.EXPECT().CacheFor(ctx,
+				gomock.Any(), // map[string]informer.IndexedField{}
+				gomock.Any(),
+				gomock.Any(),
+				gomock.Any(),
+				gomock.Any(), // can't do (*tablelistconvert.Client)(nil),
+				attributes.GVK(podSchema),
+				attributes.Namespaced(podSchema),
+				true, gomock.Any()).Return(c, nil)
+			tb.EXPECT().GetTransformFunc(podGVK, gomock.Any(), false, nil).Return(func(obj interface{}) (interface{}, error) { return obj, nil })
+			cf.EXPECT().DoneWithCache(c)
+			bloi.EXPECT().AugmentList(ctx, &originalList, gomock.Any(), gomock.Any(), true, gomock.Any()).Return(nil)
+			err := s.AugmentRelationships(ctx, gvk, &originalList, apiOp)
+			assert.Nil(t, err)
+		},
+	})
 	t.Parallel()
 	for _, test := range tests {
 		t.Run(test.description, func(t *testing.T) {
@@ -937,6 +1046,20 @@ func TestAugmentRelationships(t *testing.T) {
 }
 
 func TestListByPartitionWithUserAccess(t *testing.T) {
+	targetGroup := "ext.cattle.io"
+	targetKind := "Token"
+	gvk := schema2.GroupVersionKind{
+		Group:   targetGroup,
+		Version: "v1",
+		Kind:    targetKind,
+	}
+	// This test exercises the ownership filter that (in production) is
+	// registered by rancher/rancher's pkg/ext/stores/install.go for its
+	// extension-apiserver-backed resources -- register the equivalent
+	// filter here so this test doesn't depend on rancher/rancher wiring.
+	ownership.Register(gvk, ownership.NewUserIDLabelFilter("cattle.io/user-id"))
+	defer ownership.Unregister(gvk)
+
 	type testCase struct {
 		description     string
 		accessSetSetter func(accessSet *accesscontrol.AccessSet)
@@ -995,8 +1118,6 @@ func TestListByPartitionWithUserAccess(t *testing.T) {
 			}
 			var partitions []partition.Partition
 			username := "flip"
-			targetGroup := "ext.cattle.io"
-			targetKind := "Token"
 			accessSet := &accesscontrol.AccessSet{ID: username}
 			accessSet.Add("list",
 				schema2.GroupResource{Group: targetGroup, Resource: "token"},
@@ -1025,10 +1146,6 @@ func TestListByPartitionWithUserAccess(t *testing.T) {
 					"verbs": []string{"list", "watch"},
 				}},
 			}
-			gvk := schema2.GroupVersionKind{
-				Group: targetGroup,
-				Kind:  targetKind,
-			}
 			opts := &sqltypes.ListOptions{
 				Filters: test.orFilters,
 				Pagination: sqltypes.Pagination{
@@ -1041,11 +1158,13 @@ func TestListByPartitionWithUserAccess(t *testing.T) {
 			someField := &informer.JSONPathField{Path: []string{"some", "field"}}
 			idField := &informer.JSONPathField{Path: []string{"id"}}
 			stateField := &informer.JSONPathField{Path: []string{"metadata", "state", "name"}}
+			descriptionField := &informer.JSONPathField{Path: []string{"metadata", "annotations", "field.cattle.io/description"}}
 			cf.EXPECT().CacheFor(gomock.Cond(isDerivedContext),
 				map[string]informer.IndexedField{
-					someField.ColumnName():  someField,
-					idField.ColumnName():    idField,
-					stateField.ColumnName(): stateField,
+					someField.ColumnName():        someField,
+					idField.ColumnName():          idField,
+					stateField.ColumnName():       stateField,
+					descriptionField.ColumnName(): descriptionField,
 				},
 				gomock.Any(),
 				gomock.Any(),
@@ -1114,12 +1233,14 @@ func TestReset(t *testing.T) {
 			cg.EXPECT().TableAdminClient(nil, nsSchema, "", &WarningBuffer{}).Return(ri, nil)
 			idField := &informer.JSONPathField{Path: []string{"id"}}
 			stateField := &informer.JSONPathField{Path: []string{"metadata", "state", "name"}}
+			descriptionField := &informer.JSONPathField{Path: []string{"metadata", "annotations", "field.cattle.io/description"}}
 			displayField := &informer.JSONPathField{Path: []string{"spec", "displayName"}}
 			cf.EXPECT().CacheFor(context.Background(),
 				map[string]informer.IndexedField{
-					idField.ColumnName():      idField,
-					stateField.ColumnName():   stateField,
-					displayField.ColumnName(): displayField,
+					idField.ColumnName():          idField,
+					stateField.ColumnName():       stateField,
+					descriptionField.ColumnName(): descriptionField,
+					displayField.ColumnName():     displayField,
 				},
 				gomock.Any(),
 				gomock.Any(),
@@ -1276,12 +1397,14 @@ func TestReset(t *testing.T) {
 			cg.EXPECT().TableAdminClient(nil, nsSchema, "", &WarningBuffer{}).Return(ri, nil)
 			idField := &informer.JSONPathField{Path: []string{"id"}}
 			stateField := &informer.JSONPathField{Path: []string{"metadata", "state", "name"}}
+			descriptionField := &informer.JSONPathField{Path: []string{"metadata", "annotations", "field.cattle.io/description"}}
 			displayField := &informer.JSONPathField{Path: []string{"spec", "displayName"}}
 			cf.EXPECT().CacheFor(context.Background(),
 				map[string]informer.IndexedField{
-					idField.ColumnName():      idField,
-					stateField.ColumnName():   stateField,
-					displayField.ColumnName(): displayField,
+					idField.ColumnName():          idField,
+					stateField.ColumnName():       stateField,
+					descriptionField.ColumnName(): descriptionField,
+					displayField.ColumnName():     displayField,
 				},
 				gomock.Any(),
 				gomock.Any(),
@@ -1542,7 +1665,7 @@ func TestCreate(t *testing.T) {
 					"apiVersion": "v1",
 					"kind":       "Secret",
 					"metadata": map[string]interface{}{
-						"generateName": "t-",
+						"generateName": "s-",
 						"namespace":    "testing-ns",
 					},
 				}},
@@ -2282,4 +2405,78 @@ func TestPatchFallsBackToAPIOpNamespace(t *testing.T) {
 	_, _, err = s.Update(apiOp, schema, types.APIObject{}, "testing-secret")
 	assert.NoError(t, err)
 	assert.Equal(t, "testing-ns", gotNamespace)
+}
+
+func TestCacheForRetriesOnConcurrentReset(t *testing.T) {
+	cg := NewMockClientGetter(gomock.NewController(t))
+	cf := NewMockCacheFactory(gomock.NewController(t))
+	ri := NewMockResourceInterface(gomock.NewController(t))
+	tb := NewMockTransformBuilder(gomock.NewController(t))
+	bloi := NewMockByOptionsLister(gomock.NewController(t))
+	c := &factory.Cache{ByOptionsLister: &informer.Informer{ByOptionsLister: bloi}}
+
+	s := &Store{
+		clientGetter:     cg,
+		cacheFactory:     cf,
+		transformBuilder: tb,
+	}
+
+	apiOp := &types.APIRequest{Request: &http.Request{URL: &url.URL{}}}
+	apiSchema := &types.APISchema{
+		Schema: &schemas.Schema{Attributes: map[string]interface{}{
+			"verbs": []string{"list", "watch"},
+		}},
+	}
+	gvk := schema2.GroupVersionKind{Group: "some", Version: "test", Kind: "gvk"}
+	attributes.SetGVK(apiSchema, gvk)
+
+	cg.EXPECT().TableAdminClient(apiOp, apiSchema, "", &WarningBuffer{}).Return(ri, nil)
+	tb.EXPECT().GetTransformFunc(gvk, gomock.Any(), false, nil).
+		Return(func(obj interface{}) (interface{}, error) { return obj, nil })
+
+	gomock.InOrder(
+		// First call races with a concurrent schema Stop() and should be retried, not failed.
+		cf.EXPECT().CacheFor(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gvk, gomock.Any(), gomock.Any(), gomock.Any()).
+			Return(nil, fmt.Errorf("cache context canceled while waiting for SQL cache sync for %v: %w", gvk, factory.ErrCacheReset)),
+		cf.EXPECT().CacheFor(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gvk, gomock.Any(), gomock.Any(), gomock.Any()).
+			Return(c, nil),
+	)
+
+	got, err := s.cacheFor(context.Background(), apiOp, apiSchema)
+	assert.NoError(t, err)
+	assert.Equal(t, c, got)
+}
+
+func TestCacheForDoesNotRetryOnOtherErrors(t *testing.T) {
+	cg := NewMockClientGetter(gomock.NewController(t))
+	cf := NewMockCacheFactory(gomock.NewController(t))
+	ri := NewMockResourceInterface(gomock.NewController(t))
+	tb := NewMockTransformBuilder(gomock.NewController(t))
+
+	s := &Store{
+		clientGetter:     cg,
+		cacheFactory:     cf,
+		transformBuilder: tb,
+	}
+
+	apiOp := &types.APIRequest{Request: &http.Request{URL: &url.URL{}}}
+	apiSchema := &types.APISchema{
+		Schema: &schemas.Schema{Attributes: map[string]interface{}{
+			"verbs": []string{"list", "watch"},
+		}},
+	}
+	gvk := schema2.GroupVersionKind{Group: "some", Version: "test", Kind: "gvk"}
+	attributes.SetGVK(apiSchema, gvk)
+
+	cg.EXPECT().TableAdminClient(apiOp, apiSchema, "", &WarningBuffer{}).Return(ri, nil)
+	tb.EXPECT().GetTransformFunc(gvk, gomock.Any(), false, nil).
+		Return(func(obj interface{}) (interface{}, error) { return obj, nil })
+
+	// An unrelated, non-retryable error should be surfaced immediately, with no retry.
+	cf.EXPECT().CacheFor(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gvk, gomock.Any(), gomock.Any(), gomock.Any()).
+		Times(1).
+		Return(nil, errors.New("boom"))
+
+	_, err := s.cacheFor(context.Background(), apiOp, apiSchema)
+	assert.Error(t, err)
 }

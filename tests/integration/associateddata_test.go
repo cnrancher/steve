@@ -47,10 +47,10 @@ func (i *IntegrationSuite) TestAssociatedData() {
 	authMiddleware := auth.ToMiddleware(auth.AuthenticatorFunc(impersonateOrAdmin))
 
 	steveHandler, err := server.New(ctx, i.restCfg, &server.Options{
-		SQLCache: true,
 		SQLCacheFactoryOptions: factory.CacheFactoryOptions{
 			GCInterval:  15 * time.Minute,
 			GCKeepCount: 1000,
+			UseTempDir:  true,
 		},
 		AuthMiddleware: authMiddleware,
 	})

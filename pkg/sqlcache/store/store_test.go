@@ -22,8 +22,10 @@ import (
 	"github.com/rancher/steve/pkg/sqlcache/sqltypes"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/tools/cache"
 )
 
 func testStoreKeyFunc(obj interface{}) (string, error) {
@@ -385,6 +387,77 @@ func TestDelete(t *testing.T) {
 	}
 }
 
+// TestDeleteTombstone verifies that Store.Delete honors the cache.Store
+// contract for cache.DeletedFinalStateUnknown wrappers, which the reflector
+// hands to Delete on missed-delete relists. See rancher/rancher#55228:
+// before the fix the wrapper reached the after-delete hook's meta.Accessor
+// call, the hook errored, and the whole DELETE transaction rolled back —
+// so the row survived in the SQLite cache as stale data.
+func TestDeleteTombstone(t *testing.T) {
+	testObject := testStoreObject{Id: "something", Val: "a"}
+
+	t.Run("tombstone with payload — unwraps and deletes", func(t *testing.T) {
+		c, txC := SetupMockDB(t)
+		store := setupTombstoneStore(t, c)
+
+		var hookSawKey string
+		var hookSawObj any
+		store.RegisterAfterDelete(func(key string, obj any, _ db.TxClient) error {
+			hookSawKey = key
+			hookSawObj = obj
+			return nil
+		})
+
+		stmt := NewMockStmt(gomock.NewController(t))
+		txC.EXPECT().Stmt(store.deleteStmt).Return(stmt)
+		stmt.EXPECT().Exec(testObject.Id).Return(nil, nil)
+		c.EXPECT().WithTransaction(gomock.Any(), true, gomock.Any()).Return(nil).Do(
+			func(_ context.Context, _ bool, f db.WithTransactionFunction) {
+				require.NoError(t, f(txC))
+			})
+
+		tombstone := cache.DeletedFinalStateUnknown{Key: testObject.Id, Obj: testObject}
+		require.NoError(t, store.Delete(tombstone))
+		require.Equal(t, testObject.Id, hookSawKey)
+		require.Equal(t, testObject, hookSawObj,
+			"after-delete hook must see the unwrapped object, not the tombstone wrapper")
+	})
+
+	t.Run("tombstone with nil payload — short-circuits", func(t *testing.T) {
+		c, _ := SetupMockDB(t)
+		store := setupTombstoneStore(t, c)
+
+		hookCalled := false
+		store.RegisterAfterDelete(func(string, any, db.TxClient) error {
+			hookCalled = true
+			return nil
+		})
+		// No EXPECT on WithTransaction — gomock will fail the test if Delete
+		// reaches the SQL path at all.
+
+		tombstone := cache.DeletedFinalStateUnknown{Key: "ghost", Obj: nil}
+		require.NoError(t, store.Delete(tombstone))
+		require.False(t, hookCalled, "after-delete hook must not run for a nil-payload tombstone")
+	})
+}
+
+// setupTombstoneStore is a SetupStore variant whose keyFunc handles
+// cache.DeletedFinalStateUnknown (matching the real DeletionHandling
+// MetaNamespaceKeyFunc that production callers use).
+func setupTombstoneStore(t *testing.T, client *MockClient) *Store {
+	name := "testStoreObject"
+	gvk := schema.GroupVersionKind{Group: "", Version: "v1", Kind: name}
+	keyFunc := func(obj any) (string, error) {
+		if t, ok := obj.(cache.DeletedFinalStateUnknown); ok {
+			return t.Key, nil
+		}
+		return obj.(testStoreObject).Id, nil
+	}
+	s, err := NewStore(context.Background(), testStoreObject{}, keyFunc, client, false, gvk, name, nil, nil)
+	require.NoError(t, err)
+	return s
+}
+
 // List returns a list of all the currently non-empty accumulators
 func TestList(t *testing.T) {
 	type testCase struct {
@@ -618,6 +691,51 @@ func TestReplace(t *testing.T) {
 		assert.Nil(t, err)
 	},
 	})
+	tests = append(tests, testCase{description: "Replace re-adds objects in input order", test: func(t *testing.T, shouldEncrypt bool) {
+		c, txC := SetupMockDB(t)
+		store := SetupStore(t, c, shouldEncrypt)
+		stmt := NewMockStmt(gomock.NewController(t))
+
+		// Objects are intentionally not in key-sorted order; Replace must
+		// preserve this exact order when re-adding them (regression for
+		// rancher/rancher#56187, where map iteration shuffled the order).
+		objs := []testStoreObject{
+			{Id: "c", Val: "3"},
+			{Id: "a", Val: "1"},
+			{Id: "b", Val: "2"},
+		}
+
+		txC.EXPECT().Stmt(store.deleteAllStmt).Return(stmt)
+		stmt.EXPECT().Exec()
+
+		var addOrder []string
+		store.RegisterAfterAdd(func(key string, _ any, _ db.TxClient) error {
+			addOrder = append(addOrder, key)
+			return nil
+		})
+
+		expectedObj := getExpectedObj(shouldEncrypt)
+		for _, obj := range objs {
+			c.EXPECT().Serialize(obj, shouldEncrypt).Return(expectedObj, nil)
+			c.EXPECT().Upsert(txC, store.upsertStmt, obj.Id, expectedObj)
+		}
+
+		c.EXPECT().WithTransaction(gomock.Any(), true, gomock.Any()).Return(nil).Do(
+			func(ctx context.Context, shouldEncrypt bool, f db.WithTransactionFunction) {
+				if err := f(txC); err != nil {
+					t.Fail()
+				}
+			})
+
+		input := make([]any, len(objs))
+		for i := range objs {
+			input[i] = objs[i]
+		}
+		err := store.Replace(input, "999")
+		assert.Nil(t, err)
+		assert.Equal(t, []string{"c", "a", "b"}, addOrder)
+	},
+	})
 	tests = append(tests, testCase{description: "Replace with no DB client errors and no items", test: func(t *testing.T, shouldEncrypt bool) {
 		c, txC := SetupMockDB(t)
 		store := SetupStore(t, c, shouldEncrypt)
@@ -783,8 +901,6 @@ func TestAddWithOneUpdate(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.description, func(t *testing.T) {
 			c, txC := SetupMockDB(t)
-			stmts := NewMockStmt(gomock.NewController(t))
-			preparedStmt := NewMockStmt(gomock.NewController(t))
 			store := SetupStoreWithExternalDependencies(t, c, test.updateExternal, test.updateSelf)
 
 			c.EXPECT().Serialize(testObject, false).Return(testObjectSerialized, nil)
@@ -800,45 +916,29 @@ func TestAddWithOneUpdate(t *testing.T) {
 				LEFT OUTER JOIN "_v1_Namespace_labels" lt0 ON f.key = lt0.key
 				JOIN "management.cattle.io_v3_Project_fields" ex2 ON (lt0.value = ex2."metadata.name")
 				WHERE (lt0.label = "field.cattle.io/projectId") AND f."spec.displayName" != ex2."spec.displayName"`
-			args1 := []any{}
-			c.EXPECT().Prepare(WSIgnoringMatcher(rawStmt)).Return(preparedStmt, nil)
-			c.EXPECT().QueryForRows(gomock.Any(), gomock.Any(), args1)
-			preparedStmt.EXPECT().Close()
+			txC.EXPECT().Query(gomock.Any(), WSIgnoringMatcher(rawStmt))
 			c.EXPECT().ReadStringsN(gomock.Any(), 2).Return([][]string{{"lego.cattle.io/fields1", "moose1"}}, nil)
 			// Override check:
 			rawStmt2 := `SELECT f."spec.displayName" FROM  "_v1_Namespace_fields" f WHERE f.key = ?`
-			c.EXPECT().Prepare(WSIgnoringMatcher(rawStmt2)).Return(preparedStmt, nil)
-			c.EXPECT().QueryForRows(gomock.Any(), preparedStmt, gomock.Any())
-			preparedStmt.EXPECT().Close()
+			txC.EXPECT().Query(gomock.Any(), WSIgnoringMatcher(rawStmt2), gomock.Any())
 			c.EXPECT().ReadStrings(gomock.Any())
 
 			rawStmt2a := `UPDATE "_v1_Namespace_fields" SET "spec.displayName" = ? WHERE key = ?`
-			c.EXPECT().Prepare(rawStmt2a).Return(preparedStmt, nil)
-			txC.EXPECT().Stmt(preparedStmt).Return(stmts)
-			preparedStmt.EXPECT().Close()
-			stmts.EXPECT().Exec("moose1", "lego.cattle.io/fields1")
+			txC.EXPECT().Exec(rawStmt2a, "moose1", "lego.cattle.io/fields1")
 
 			rawStmt3 := `SELECT DISTINCT f.key, ex2."spec.projectName" FROM "_v1_Pods_fields" f
 			JOIN "provisioner.cattle.io_v3_Cluster_fields" ex2 ON f."field.cattle.io/fixer" = ex2."metadata.name"
 			WHERE f."spec.projectName" != ex2."spec.projectName"`
-			c.EXPECT().Prepare(WSIgnoringMatcher(rawStmt3)).Return(preparedStmt, nil)
-			args2 := []any{}
-			c.EXPECT().QueryForRows(gomock.Any(), preparedStmt, args2)
-			preparedStmt.EXPECT().Close()
+			txC.EXPECT().Query(gomock.Any(), WSIgnoringMatcher(rawStmt3))
 
 			c.EXPECT().ReadStringsN(gomock.Any(), 2).Return([][]string{{"lego.cattle.io/fields2", "moose2"}}, nil)
 			// Override check:
 			rawStmt2 = `SELECT f."spec.projectName" FROM  "_v1_Pods_fields" f WHERE f.key = ?`
-			c.EXPECT().Prepare(WSIgnoringMatcher(rawStmt2)).Return(preparedStmt, nil)
-			c.EXPECT().QueryForRows(gomock.Any(), preparedStmt, gomock.Any())
-			preparedStmt.EXPECT().Close()
+			txC.EXPECT().Query(gomock.Any(), WSIgnoringMatcher(rawStmt2), gomock.Any())
 			c.EXPECT().ReadStrings(gomock.Any())
 
 			rawStmt4 := `UPDATE "_v1_Pods_fields" SET "spec.projectName" = ? WHERE key = ?`
-			c.EXPECT().Prepare(rawStmt4).Return(preparedStmt, nil)
-			txC.EXPECT().Stmt(preparedStmt).Return(stmts)
-			stmts.EXPECT().Exec("moose2", "lego.cattle.io/fields2")
-			preparedStmt.EXPECT().Close()
+			txC.EXPECT().Exec(rawStmt4, "moose2", "lego.cattle.io/fields2")
 
 			err := store.Add(testObject)
 			assert.Nil(t, err)
@@ -856,8 +956,6 @@ func TestAddWithExternalUpdates(t *testing.T) {
 	var tests []testCase
 	tests = append(tests, testCase{description: "Add with no DB client errors", test: func(t *testing.T) {
 		c, txC := SetupMockDB(t)
-		stmts := NewMockStmt(gomock.NewController(t))
-		preparedStmt := NewMockStmt(gomock.NewController(t))
 		store := SetupStoreWithExternalDependencies(t, c, true, false)
 
 		c.EXPECT().Serialize(testObject, false).Return(testObjectSerialized, nil)
@@ -873,50 +971,31 @@ func TestAddWithExternalUpdates(t *testing.T) {
 			LEFT OUTER JOIN "_v1_Namespace_labels" lt0 ON f.key = lt0.key
 			JOIN "management.cattle.io_v3_Project_fields" ex2 ON (lt0.value = ex2."metadata.name")
 			WHERE (lt0.label = "field.cattle.io/projectId") AND f."spec.displayName" != ex2."spec.displayName"`
-		c.EXPECT().Prepare(WSIgnoringMatcher(rawStmt)).Return(preparedStmt, nil)
-		args1 := []any{}
-		c.EXPECT().QueryForRows(gomock.Any(), gomock.Any(), args1)
-		preparedStmt.EXPECT().Close()
+		txC.EXPECT().Query(gomock.Any(), WSIgnoringMatcher(rawStmt))
 		c.EXPECT().ReadStringsN(gomock.Any(), 2).Return([][]string{{"lego.cattle.io/fields1", "moose1"}}, nil)
 
 		// Override check:
 		rawStmt1b := `SELECT f."spec.displayName" FROM  "_v1_Namespace_fields" f WHERE f.key = ?`
-		c.EXPECT().Prepare(WSIgnoringMatcher(rawStmt1b)).Return(preparedStmt, nil)
-		args1b := []any{"lego.cattle.io/fields1"}
-		c.EXPECT().QueryForRows(gomock.Any(), preparedStmt, args1b)
-		preparedStmt.EXPECT().Close()
+		txC.EXPECT().Query(gomock.Any(), WSIgnoringMatcher(rawStmt1b), "lego.cattle.io/fields1")
 		c.EXPECT().ReadStrings(gomock.Any()).Return([]string{"flipper"}, nil)
 
 		rawStmt2 := `UPDATE "_v1_Namespace_fields" SET "spec.displayName" = ? WHERE key = ?`
-		c.EXPECT().Prepare(rawStmt2).Return(preparedStmt, nil)
-		txC.EXPECT().Stmt(preparedStmt).Return(stmts)
-		preparedStmt.EXPECT().Close()
-		stmts.EXPECT().Exec("moose1", "lego.cattle.io/fields1")
+		txC.EXPECT().Exec(rawStmt2, "moose1", "lego.cattle.io/fields1")
 
 		rawStmt3 := `SELECT DISTINCT f.key, ex2."spec.projectName"
          FROM "_v1_Pods_fields" f JOIN "provisioner.cattle.io_v3_Cluster_fields" ex2
          ON f."field.cattle.io/fixer" = ex2."metadata.name"
          WHERE f."spec.projectName" != ex2."spec.projectName"`
-		c.EXPECT().Prepare(WSIgnoringMatcher(rawStmt3)).Return(preparedStmt, nil)
-		args2 := []any{}
-		c.EXPECT().QueryForRows(gomock.Any(),
-			preparedStmt, args2)
-		preparedStmt.EXPECT().Close()
+		txC.EXPECT().Query(gomock.Any(), WSIgnoringMatcher(rawStmt3))
 		c.EXPECT().ReadStringsN(gomock.Any(), 2).Return([][]string{{"lego.cattle.io/fields2", "moose2"}}, nil)
 
 		// Override check:
 		rawStmt3b := `SELECT f."spec.projectName" FROM  "_v1_Pods_fields" f WHERE f.key = ?`
-		c.EXPECT().Prepare(WSIgnoringMatcher(rawStmt3b)).Return(preparedStmt, nil)
-		args3b := []any{"lego.cattle.io/fields2"}
-		c.EXPECT().QueryForRows(gomock.Any(), preparedStmt, args3b)
-		preparedStmt.EXPECT().Close()
+		txC.EXPECT().Query(gomock.Any(), WSIgnoringMatcher(rawStmt3b), "lego.cattle.io/fields2")
 		c.EXPECT().ReadStrings(gomock.Any()).Return([]string{"snorkel"}, nil)
 
 		rawStmt4 := `UPDATE "_v1_Pods_fields" SET "spec.projectName" = ? WHERE key = ?`
-		c.EXPECT().Prepare(rawStmt4).Return(preparedStmt, nil)
-		txC.EXPECT().Stmt(preparedStmt).Return(stmts)
-		stmts.EXPECT().Exec("moose2", "lego.cattle.io/fields2")
-		preparedStmt.EXPECT().Close()
+		txC.EXPECT().Exec(rawStmt4, "moose2", "lego.cattle.io/fields2")
 
 		err := store.Add(testObject)
 		assert.Nil(t, err)
@@ -941,8 +1020,6 @@ func TestAddWithSelfUpdates(t *testing.T) {
 	var tests []testCase
 	tests = append(tests, testCase{description: "Add with no DB client errors", test: func(t *testing.T) {
 		c, txC := SetupMockDB(t)
-		stmts := NewMockStmt(gomock.NewController(t))
-		preparedStmt := NewMockStmt(gomock.NewController(t))
 		store := SetupStoreWithExternalDependencies(t, c, false, true)
 
 		c.EXPECT().Serialize(testObject, false).Return(testObjectSerialized, nil)
@@ -958,49 +1035,31 @@ func TestAddWithSelfUpdates(t *testing.T) {
 	LEFT OUTER JOIN "_v1_Namespace_labels" lt0 ON f.key = lt0.key
 	JOIN "management.cattle.io_v3_Project_fields" ex2 ON (lt0.value = ex2."metadata.name")
 	WHERE (lt0.label = "field.cattle.io/projectId") AND f."spec.displayName" != ex2."spec.displayName"`
-		c.EXPECT().Prepare(WSIgnoringMatcher(rawStmt)).Return(preparedStmt, nil)
-		args1 := []any{}
-		c.EXPECT().QueryForRows(gomock.Any(), gomock.Any(), args1)
-		preparedStmt.EXPECT().Close()
+		txC.EXPECT().Query(gomock.Any(), WSIgnoringMatcher(rawStmt))
 		c.EXPECT().ReadStringsN(gomock.Any(), 2).Return([][]string{{"lego.cattle.io/fields1", "moose1"}}, nil)
 
 		// Override check:
 		rawStmt1b := `SELECT f."spec.displayName" FROM  "_v1_Namespace_fields" f WHERE f.key = ?`
-		c.EXPECT().Prepare(WSIgnoringMatcher(rawStmt1b)).Return(preparedStmt, nil)
-		args1b := []any{"lego.cattle.io/fields1"}
-		c.EXPECT().QueryForRows(gomock.Any(), preparedStmt, args1b)
-		preparedStmt.EXPECT().Close()
+		txC.EXPECT().Query(gomock.Any(), WSIgnoringMatcher(rawStmt1b), "lego.cattle.io/fields1")
 		c.EXPECT().ReadStrings(gomock.Any()).Return([]string{"flipper"}, nil)
 
 		rawStmt2 := `UPDATE "_v1_Namespace_fields" SET "spec.displayName" = ? WHERE key = ?`
-		c.EXPECT().Prepare(rawStmt2).Return(preparedStmt, nil)
-		txC.EXPECT().Stmt(preparedStmt).Return(stmts)
-		preparedStmt.EXPECT().Close()
-		stmts.EXPECT().Exec("moose1", "lego.cattle.io/fields1")
+		txC.EXPECT().Exec(rawStmt2, "moose1", "lego.cattle.io/fields1")
 
 		rawStmt3 := `SELECT DISTINCT f.key, ex2."spec.projectName"
          FROM "_v1_Pods_fields" f JOIN "provisioner.cattle.io_v3_Cluster_fields" ex2
          ON f."field.cattle.io/fixer" = ex2."metadata.name"
          WHERE f."spec.projectName" != ex2."spec.projectName"`
-		c.EXPECT().Prepare(WSIgnoringMatcher(rawStmt3)).Return(preparedStmt, nil)
-		args2 := []any{}
-		c.EXPECT().QueryForRows(gomock.Any(), preparedStmt, args2)
-		preparedStmt.EXPECT().Close()
+		txC.EXPECT().Query(gomock.Any(), WSIgnoringMatcher(rawStmt3))
 		c.EXPECT().ReadStringsN(gomock.Any(), 2).Return([][]string{{"field.cattle.io/fixer", "moose1"}}, nil)
 
 		// Override check:
 		rawStmt3b := `SELECT f."spec.projectName" FROM  "_v1_Pods_fields" f WHERE f.key = ?`
-		c.EXPECT().Prepare(WSIgnoringMatcher(rawStmt3b)).Return(preparedStmt, nil)
-		args3b := []any{"field.cattle.io/fixer"}
-		c.EXPECT().QueryForRows(gomock.Any(), preparedStmt, args3b)
-		preparedStmt.EXPECT().Close()
+		txC.EXPECT().Query(gomock.Any(), WSIgnoringMatcher(rawStmt3b), "field.cattle.io/fixer")
 		c.EXPECT().ReadStrings(gomock.Any()).Return([]string{"snorkel"}, nil)
 
 		rawStmt4 := `UPDATE "_v1_Pods_fields" SET "spec.projectName" = ? WHERE key = ?`
-		c.EXPECT().Prepare(rawStmt4).Return(preparedStmt, nil)
-		txC.EXPECT().Stmt(preparedStmt).Return(stmts)
-		stmts.EXPECT().Exec("moose1", "field.cattle.io/fixer")
-		preparedStmt.EXPECT().Close()
+		txC.EXPECT().Exec(rawStmt4, "moose1", "field.cattle.io/fixer")
 
 		err := store.Add(testObject)
 		assert.Nil(t, err)
@@ -1025,8 +1084,6 @@ func TestAddWithBothUpdates(t *testing.T) {
 	var tests []testCase
 	tests = append(tests, testCase{description: "Update both external and self", test: func(t *testing.T) {
 		c, txC := SetupMockDB(t)
-		stmts := NewMockStmt(gomock.NewController(t))
-		preparedStmt := NewMockStmt(gomock.NewController(t))
 		store := SetupStoreWithExternalDependencies(t, c, true, true)
 
 		rawStmt := `SELECT DISTINCT f.key, ex2."spec.displayName" FROM "_v1_Namespace_fields" f
@@ -1054,44 +1111,27 @@ func TestAddWithBothUpdates(t *testing.T) {
 						t.Fail()
 					}
 				})
-			c.EXPECT().Prepare(WSIgnoringMatcher(rawStmt)).Return(preparedStmt, nil)
-			args1 := []any{}
-			c.EXPECT().QueryForRows(gomock.Any(), gomock.Any(), args1)
-			preparedStmt.EXPECT().Close()
+			// Reads run on the transaction's own connection, not the pool:
+			// a pooled Prepare here can deadlock the write transaction.
+			txC.EXPECT().Query(gomock.Any(), WSIgnoringMatcher(rawStmt))
 			c.EXPECT().ReadStringsN(gomock.Any(), 2).Return([][]string{{"lego.cattle.io/fields1", "moose1"}}, nil)
 			// Override check:
 			rawStmt2 := `SELECT f."spec.displayName" FROM  "_v1_Namespace_fields" f WHERE f.key = ?`
-			c.EXPECT().Prepare(WSIgnoringMatcher(rawStmt2)).Return(preparedStmt, nil)
-			args1b := []any{"lego.cattle.io/fields1"}
-			c.EXPECT().QueryForRows(gomock.Any(), preparedStmt, args1b)
-			preparedStmt.EXPECT().Close()
+			txC.EXPECT().Query(gomock.Any(), WSIgnoringMatcher(rawStmt2), "lego.cattle.io/fields1")
 			c.EXPECT().ReadStrings(gomock.Any())
 
 			rawStmt2a := `UPDATE "_v1_Namespace_fields" SET "spec.displayName" = ? WHERE key = ?`
-			c.EXPECT().Prepare(rawStmt2a).Return(preparedStmt, nil)
-			txC.EXPECT().Stmt(preparedStmt).Return(stmts)
-			preparedStmt.EXPECT().Close()
-			stmts.EXPECT().Exec("moose1", "lego.cattle.io/fields1")
+			txC.EXPECT().Exec(rawStmt2a, "moose1", "lego.cattle.io/fields1")
 
-			c.EXPECT().Prepare(WSIgnoringMatcher(rawStmt3)).Return(preparedStmt, nil)
-			args2 := []any{}
-			c.EXPECT().QueryForRows(gomock.Any(), preparedStmt, args2)
-			preparedStmt.EXPECT().Close()
-
+			txC.EXPECT().Query(gomock.Any(), WSIgnoringMatcher(rawStmt3))
 			c.EXPECT().ReadStringsN(gomock.Any(), 2).Return([][]string{{"field.cattle.io/fixer", "moose1"}}, nil)
 			// Override check:
 			rawStmt2 = `SELECT f."spec.projectName" FROM  "_v1_Pods_fields" f WHERE f.key = ?`
-			c.EXPECT().Prepare(WSIgnoringMatcher(rawStmt2)).Return(preparedStmt, nil)
-			args3b := []any{"field.cattle.io/fixer"}
-			c.EXPECT().QueryForRows(gomock.Any(), preparedStmt, args3b)
-			preparedStmt.EXPECT().Close()
+			txC.EXPECT().Query(gomock.Any(), WSIgnoringMatcher(rawStmt2), "field.cattle.io/fixer")
 			c.EXPECT().ReadStrings(gomock.Any())
 
 			rawStmt4 := `UPDATE "_v1_Pods_fields" SET "spec.projectName" = ? WHERE key = ?`
-			c.EXPECT().Prepare(rawStmt4).Return(preparedStmt, nil)
-			txC.EXPECT().Stmt(preparedStmt).Return(stmts)
-			stmts.EXPECT().Exec("moose1", "field.cattle.io/fixer")
-			preparedStmt.EXPECT().Close()
+			txC.EXPECT().Exec(rawStmt4, "moose1", "field.cattle.io/fixer")
 			// And again for the other object
 		}
 
@@ -1193,3 +1233,53 @@ SELECT DISTINCT f.key, ex2."spec.displayName" FROM "_v1_Namespace_fields" f
 	JOIN "management.cattle.io_v3_Project_fields" ex2 ON (lt0.value = ex2."metadata.name")
 	WHERE (lt0.label = "field.cattle.io/projectId") AND f."spec.displayName" != ex2."spec.displayName"
 */
+
+// TestUpdateExternalInfoUsesTransactionConnection pins the invariant that
+// updateExternalInfo issues no pooled statement while the write transaction is
+// open.
+//
+// A *sql.Stmt prepared on the pool records every connection it was prepared on,
+// and Stmt.finalClose takes driverConn.Lock on each of them - but rows.Close
+// hands that connection back to the pool before running finalClose. A writer
+// that grabs the freed connection holds its mutex for the whole of
+// BEGIN IMMEDIATE, so the transaction holding the SQLite write lock ends up
+// waiting on a writer waiting for that same write lock. Only busy_timeout
+// breaks the cycle; production saw 335s and 344s holds.
+//
+// The mocks are strict, so any call to Client.Prepare or Client.QueryForRows
+// between BEGIN and COMMIT fails the test. Every read must go through
+// TxClient.Query, which reuses the transaction's own connection and never
+// creates a *sql.Stmt.
+func TestUpdateExternalInfoUsesTransactionConnection(t *testing.T) {
+	c, txC := SetupMockDB(t)
+	store := SetupStoreWithExternalDependencies(t, c, true, false)
+
+	testObject := testStoreObject{Id: "testStoreObject", Val: "a"}
+	testObjectSerialized := db.SerializedObject{Bytes: []byte("testobject")}
+
+	c.EXPECT().Serialize(testObject, false).Return(testObjectSerialized, nil)
+	c.EXPECT().Upsert(txC, store.upsertStmt, "testStoreObject", testObjectSerialized).Return(nil)
+	c.EXPECT().WithTransaction(gomock.Any(), true, gomock.Any()).Return(nil).Do(
+		func(ctx context.Context, shouldEncrypt bool, f db.WithTransactionFunction) {
+			assert.Nil(t, f(txC))
+		}).Times(2)
+
+	// The helper wires one label dependency and one non-label dependency, so
+	// each of these happens twice: the dependency query, then the
+	// overrideCheck read, both on the transaction.
+	txC.EXPECT().Query(gomock.Any(), gomock.Any()).Return(nil, nil).Times(2)
+	c.EXPECT().ReadStringsN(gomock.Any(), 2).
+		Return([][]string{{"some/key", "newvalue"}}, nil).Times(2)
+	txC.EXPECT().Query(gomock.Any(), gomock.Any(), "some/key").Return(nil, nil).Times(2)
+	c.EXPECT().ReadStrings(gomock.Any()).Return(nil, nil).Times(2)
+
+	// The UPDATEs are one-shots on the tx, not a pooled Prepare + tx.Stmt.
+	txC.EXPECT().Exec(
+		`UPDATE "_v1_Namespace_fields" SET "spec.displayName" = ? WHERE key = ?`,
+		"newvalue", "some/key").Return(nil, nil)
+	txC.EXPECT().Exec(
+		`UPDATE "_v1_Pods_fields" SET "spec.projectName" = ? WHERE key = ?`,
+		"newvalue", "some/key").Return(nil, nil)
+
+	assert.Nil(t, store.Add(testObject))
+}

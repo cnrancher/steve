@@ -5,14 +5,13 @@ import (
 	"fmt"
 
 	"github.com/sirupsen/logrus"
-	"github.com/urfave/cli/v2"
+	"github.com/urfave/cli/v3"
 	"k8s.io/klog/v2"
 )
 
 type Config struct {
 	Debug      bool
 	DebugLevel int
-	SQLCache   bool
 }
 
 func (c *Config) MustSetupDebug() {
@@ -53,10 +52,6 @@ func Flags(config *Config) []cli.Flag {
 			Name:        "debug-level",
 			Value:       1,
 			Destination: &config.DebugLevel,
-		},
-		&cli.BoolFlag{
-			Name:        "sql-cache",
-			Destination: &config.SQLCache,
 		},
 	}
 }

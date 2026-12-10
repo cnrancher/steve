@@ -5,6 +5,7 @@ package factory
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"sync"
@@ -16,11 +17,17 @@ import (
 	"github.com/rancher/steve/pkg/sqlcache/encryption"
 	"github.com/rancher/steve/pkg/sqlcache/informer"
 	"github.com/rancher/steve/pkg/sqlcache/sqltypes"
-	"k8s.io/apimachinery/pkg/api/errors"
+	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/tools/cache"
 )
+
+// ErrCacheReset is returned (wrapped) by CacheFor when a concurrent Stop(gvk) (eg: triggered
+// by a schema/column definition change) canceled the cache's context while we were waiting
+// for it to sync. Unlike other CacheFor errors, this one is safe for a caller to retry:
+// Stop() always leaves the informer ready for a fresh initialization by the time it returns.
+var ErrCacheReset = errors.New("cache was reset by a concurrent Stop")
 
 // EncryptAllEnvVar is set to "true" if users want all types' data blobs to be encrypted in SQLite
 // otherwise only variables in defaultEncryptedResourceTypes will have their blobs encrypted
@@ -29,6 +36,7 @@ const EncryptAllEnvVar = "CATTLE_ENCRYPT_CACHE_ALL"
 // CacheFactory builds Informer instances and keeps a cache of instances it created
 type CacheFactory struct {
 	dbClient db.Client
+	dbPath   string
 
 	// ctx determines when informers need to stop
 	ctx    context.Context
@@ -96,6 +104,11 @@ type CacheFactoryOptions struct {
 	// GCKeepCount is how many events to keep in memory
 	GCKeepCount             int
 	DBMetricsUpdateInterval time.Duration
+	// UseTempDir stores the SQLite cache database in a unique temp file instead of the
+	// fixed InformerObjectCacheDBPath. Each CacheFactory otherwise deletes and recreates
+	// that shared file on startup, which races with other CacheFactory instances (e.g.
+	// concurrent/sequential test runs) still using it. Tests should set this to true.
+	UseTempDir bool
 }
 
 // NewCacheFactory returns an informer factory instance
@@ -110,7 +123,7 @@ func NewCacheFactoryWithContext(ctx context.Context, opts CacheFactoryOptions) (
 		return nil, err
 	}
 	ctx, cancel := context.WithCancel(ctx)
-	dbClient, dbPath, err := db.NewClient(ctx, nil, m, m, false)
+	dbClient, dbPath, err := db.NewClient(ctx, nil, m, m, opts.UseTempDir)
 	if err != nil {
 		cancel()
 		return nil, err
@@ -122,6 +135,7 @@ func NewCacheFactoryWithContext(ctx context.Context, opts CacheFactoryOptions) (
 
 		encryptAll: os.Getenv(EncryptAllEnvVar) == "true",
 		dbClient:   dbClient,
+		dbPath:     dbPath,
 
 		gcKeepCount: opts.GCKeepCount,
 
@@ -240,7 +254,7 @@ func (f *CacheFactory) initializeInformerLocked(gi *guardedInformer, fields map[
 	}
 
 	if err := i.SetWatchErrorHandler(func(r *cache.Reflector, err error) {
-		if !watchable && errors.IsMethodNotSupported(err) {
+		if !watchable && k8serrors.IsMethodNotSupported(err) {
 			// expected, continue without logging
 			return
 		}
@@ -274,7 +288,7 @@ func (f *CacheFactory) waitForCacheReady(ctx context.Context, gvk schema.GroupVe
 
 	if !cache.WaitForCacheSync(ctx.Done(), gi.informer.HasSynced) {
 		if gi.ctx.Err() != nil {
-			return nil, fmt.Errorf("cache context canceled while waiting for SQL cache sync for %v: %w", gvk, gi.ctx.Err())
+			return nil, fmt.Errorf("cache context canceled while waiting for SQL cache sync for %v: %w: %w", gvk, ErrCacheReset, gi.ctx.Err())
 		}
 		if ctx.Err() != nil {
 			return nil, fmt.Errorf("request context canceled while waiting for SQL cache sync for %v: %w", gvk, ctx.Err())
@@ -296,6 +310,11 @@ func (f *CacheFactory) DoneWithCache(cache *Cache) {
 	}
 
 	cache.gi.wg.Done()
+}
+
+// DBPath returns the path to the SQLite database file backing this cache factory.
+func (f *CacheFactory) DBPath() string {
+	return f.dbPath
 }
 
 // Stop cancels ctx which stops any running informers, assigns a new ctx, resets the GVK-informer cache, and resets

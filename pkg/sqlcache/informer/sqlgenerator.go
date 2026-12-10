@@ -63,6 +63,7 @@ const (
 )
 
 var (
+	compoundNameRegex       = regexp.MustCompile(`[^a-zA-Z0-9_\-./]`)
 	containsNonNumericRegex = regexp.MustCompile(`\D`)
 	failedToGetFromSliceFmt = "[listoption indexer] failed to get subfield [%s] from slice items"
 	namespacesDbName        = "_v1_Namespace"
@@ -150,26 +151,76 @@ func (l *ListOptionIndexer) buildClauseFromProjectsOrNamespaces(orFilters sqltyp
 }
 
 func (l *ListOptionIndexer) checkRevision(lo *sqltypes.ListOptions) error {
-	l.lock.RLock()
-	latestRV := l.latestRV
-	l.lock.RUnlock()
+	if len(lo.Revision) == 0 {
+		return nil
+	}
 
-	if len(lo.Revision) > 0 {
-		currentRevision, err := strconv.ParseInt(latestRV, 10, 64)
-		if err != nil {
-			return err
-		}
+	currentRevision, err := strconv.ParseInt(l.latestResourceVersion(), 10, 64)
+	if err != nil {
+		return err
+	}
 
-		requestRevision, err := strconv.ParseInt(lo.Revision, 10, 64)
-		if err != nil {
-			return err
-		}
+	requestRevision, err := strconv.ParseInt(lo.Revision, 10, 64)
+	if err != nil {
+		return err
+	}
 
-		if currentRevision < requestRevision {
-			return ErrUnknownRevision
-		}
+	if currentRevision < requestRevision {
+		return ErrUnknownRevision
 	}
 	return nil
+}
+
+// latestResourceVersion returns the highest revision at which the cache can
+// serve a consistent view. It reconciles latestRV, which is updated per watch
+// event, with the store's last sync resourceVersion, which is the only value
+// set to the *collection* resourceVersion on a full relist (Store.Replace).
+//
+// During a relist every object is re-added, firing a watch event for each and
+// leaving latestRV at the resourceVersion of whichever object happened to be
+// processed last -- an arbitrary revision at or below the real collection
+// resourceVersion. Without this reconciliation a later request for a valid,
+// higher revision fails checkRevision with ErrUnknownRevision and never recovers
+// until an unrelated change bumps latestRV. See rancher/rancher#56187.
+func (l *ListOptionIndexer) latestResourceVersion() string {
+	l.lock.RLock()
+	latest := l.latestRV
+	l.lock.RUnlock()
+
+	syncRV := l.LastStoreSyncResourceVersion()
+	latestNum, latestErr := strconv.ParseInt(latest, 10, 64)
+	syncNum, syncErr := strconv.ParseInt(syncRV, 10, 64)
+	switch {
+	case latestErr != nil:
+		return syncRV
+	case syncErr != nil:
+		return latest
+	case syncNum > latestNum:
+		return syncRV
+	default:
+		return latest
+	}
+}
+
+// isCollectionResourceVersion reports whether targetRV is at or above the
+// collection resourceVersion recorded by the last full relist (Store.Replace).
+// Such a revision is advertised by list results (see latestResourceVersion) but
+// is not itself an event in the watch event log, so an exact-match watch rewind
+// for it never succeeds even though the client is fully caught up.
+func (l *ListOptionIndexer) isCollectionResourceVersion(targetRV string) bool {
+	return resourceVersionAtOrBelow(l.LastStoreSyncResourceVersion(), targetRV)
+}
+
+// resourceVersionAtOrBelow reports whether resource version a is less than or
+// equal to b. Both must parse as int64 resource versions; it returns false if
+// either does not.
+func resourceVersionAtOrBelow(a, b string) bool {
+	an, aerr := strconv.ParseInt(a, 10, 64)
+	bn, berr := strconv.ParseInt(b, 10, 64)
+	if aerr != nil || berr != nil {
+		return false
+	}
+	return an <= bn
 }
 
 func (l *ListOptionIndexer) compileQuery(lo *sqltypes.ListOptions,
@@ -1189,14 +1240,11 @@ func getLabelColumnNameToDisplay(fieldParts []string) (string, error) {
 	if len(lastPart) > nameLimit {
 		return "", fmt.Errorf("label value %s..%s (%d chars, max %d) is too long", lastPart[0:10], lastPart[len(lastPart)-10:], len(lastPart), nameLimit)
 	}
-	simpleName := regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*$`)
-	if simpleName.MatchString(lastPart) {
+	if isSimpleName(lastPart) {
 		columnNameToDisplay = strings.Join(fieldParts, ".")
+	} else if compoundNameRegex.MatchString(lastPart) {
+		return "", fmt.Errorf("invalid label name: %s", lastPart)
 	} else {
-		compoundName := regexp.MustCompile(`[^a-zA-Z0-9_\-./]`)
-		if compoundName.MatchString(lastPart) {
-			return "", fmt.Errorf("invalid label name: %s", lastPart)
-		}
 		columnNameToDisplay = fmt.Sprintf("metadata.labels[%s]", lastPart)
 	}
 	return columnNameToDisplay, nil
@@ -1331,11 +1379,42 @@ func smartJoin(s []string) string {
 		return s[0]
 	}
 	lastBit := s[len(s)-1]
-	simpleName := regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*$`)
-	if simpleName.MatchString(lastBit) {
+	if isSimpleName(lastBit) {
 		return strings.Join(s, ".")
 	}
 	return fmt.Sprintf("%s[%s]", strings.Join(s[0:len(s)-1], "."), lastBit)
+}
+
+// isSimpleName reports whether s matches `^[a-zA-Z_][a-zA-Z0-9_]*$`.
+//
+// This is deliberately hand-rolled rather than a regexp: smartJoin sits on the
+// per-object write path of the SQL cache (see ListOptionIndexer.addIndexFields),
+// so it must not allocate.
+func isSimpleName(s string) bool {
+	if s == "" {
+		return false
+	}
+	// the first byte is the only one that rejects digits, so test it up front
+	// rather than carrying an i > 0 guard through every iteration
+	switch c := s[0]; {
+	case c == '_':
+	case c >= 'a' && c <= 'z':
+	case c >= 'A' && c <= 'Z':
+	default:
+		return false
+	}
+	for i := 1; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c == '_':
+		case c >= 'a' && c <= 'z':
+		case c >= 'A' && c <= 'Z':
+		case c >= '0' && c <= '9':
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // toColumnName returns the column name corresponding to a field expressed as string slice

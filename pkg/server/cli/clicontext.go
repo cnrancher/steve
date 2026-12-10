@@ -12,7 +12,7 @@ import (
 	"github.com/rancher/steve/pkg/ui"
 	"github.com/rancher/wrangler/v3/pkg/kubeconfig"
 	"github.com/rancher/wrangler/v3/pkg/ratelimit"
-	"github.com/urfave/cli/v2"
+	"github.com/urfave/cli/v3"
 	"k8s.io/apiserver/pkg/authentication/user"
 )
 
@@ -36,14 +36,14 @@ type Config struct {
 }
 
 func (c *Config) MustServer(ctx context.Context) *server.Server {
-	cc, err := c.ToServer(ctx, false)
+	cc, err := c.ToServer(ctx)
 	if err != nil {
 		panic(err)
 	}
 	return cc
 }
 
-func (c *Config) ToServer(ctx context.Context, sqlCache bool) (*server.Server, error) {
+func (c *Config) ToServer(ctx context.Context) (*server.Server, error) {
 	var (
 		auth steveauth.Middleware
 	)
@@ -75,7 +75,6 @@ func (c *Config) ToServer(ctx context.Context, sqlCache bool) (*server.Server, e
 	return server.New(ctx, restConfig, &server.Options{
 		AuthMiddleware: auth,
 		Next:           ui.New(c.UIPath),
-		SQLCache:       sqlCache,
 		SQLCacheFactoryOptions: factory.CacheFactoryOptions{
 			GCKeepCount:             1000,
 			DBMetricsUpdateInterval: time.Duration(c.MetricsUpdateInterval) * time.Second,
@@ -87,12 +86,12 @@ func Flags(config *Config) []cli.Flag {
 	flags := []cli.Flag{
 		&cli.StringFlag{
 			Name:        "kubeconfig",
-			EnvVars:     []string{"KUBECONFIG"},
+			Sources:     cli.EnvVars("KUBECONFIG"),
 			Destination: &config.KubeConfig,
 		},
 		&cli.StringFlag{
 			Name:        "context",
-			EnvVars:     []string{"CONTEXT"},
+			Sources:     cli.EnvVars("CONTEXT"),
 			Destination: &config.Context,
 		},
 		&cli.StringFlag{

@@ -34,6 +34,7 @@ type ListOptionIndexer struct {
 	indexedFields map[string]IndexedField // UI field ID -> field for O(1) lookups
 	columnOrder   []string                // all UI field IDs (sorted, for deterministic iteration)
 	uniqueColumns []string                // unique database column names (for schema creation and value extraction)
+	orderedFields []IndexedField          // fields backing uniqueColumns, same order/length
 
 	// lock protects latestRV
 	lock     sync.RWMutex
@@ -143,18 +144,26 @@ func NewListOptionIndexer(ctx context.Context, s Store, opts ListOptionIndexerOp
 	slices.Sort(columnOrder)
 
 	// Build list of unique database columns (deduplicating by ColumnName())
-	// Multiple UI field IDs may map to the same database column
-	seenColumns := make(map[string]bool)
-	uniqueColumns := make([]string, 0)
+	// Multiple UI field IDs may map to the same database column; the first one
+	// in columnOrder wins.
+	columnToField := make(map[string]IndexedField, len(indexedFields))
+	uniqueColumns := make([]string, 0, len(indexedFields))
 	for _, mapKey := range columnOrder {
 		field := indexedFields[mapKey]
 		colName := field.ColumnName()
-		if !seenColumns[colName] {
-			seenColumns[colName] = true
+		if _, seen := columnToField[colName]; !seen {
+			columnToField[colName] = field
 			uniqueColumns = append(uniqueColumns, colName)
 		}
 	}
 	slices.Sort(uniqueColumns)
+
+	// Resolve each unique column to its backing field once, up front.
+	// addIndexFields runs on every object write, so it must not re-derive this.
+	orderedFields := make([]IndexedField, len(uniqueColumns))
+	for i, colName := range uniqueColumns {
+		orderedFields[i] = columnToField[colName]
+	}
 
 	maxEventHistory := opts.GCKeepCount
 	if maxEventHistory <= 0 {
@@ -167,6 +176,7 @@ func NewListOptionIndexer(ctx context.Context, s Store, opts ListOptionIndexerOp
 		indexedFields: indexedFields,
 		columnOrder:   columnOrder,
 		uniqueColumns: uniqueColumns,
+		orderedFields: orderedFields,
 		eventLog:      ring.NewCircularBuffer[*event](maxEventHistory),
 	}
 	l.RegisterAfterAdd(l.addIndexFields)
@@ -183,15 +193,8 @@ func NewListOptionIndexer(ctx context.Context, s Store, opts ListOptionIndexerOp
 	l.RegisterBeforeDropAll(l.dropFields)
 
 	columnDefs := make([]string, 0, len(uniqueColumns))
-	for _, colName := range uniqueColumns {
-		var field IndexedField
-		for _, mapKey := range columnOrder {
-			if indexedFields[mapKey].ColumnName() == colName {
-				field = indexedFields[mapKey]
-				break
-			}
-		}
-		columnDefs = append(columnDefs, fmt.Sprintf(`"%s" %s`, colName, field.ColumnType()))
+	for i, colName := range uniqueColumns {
+		columnDefs = append(columnDefs, fmt.Sprintf(`"%s" %s`, colName, orderedFields[i].ColumnType()))
 	}
 
 	dbName := db.Sanitize(i.GetName())
@@ -283,13 +286,7 @@ func NewListOptionIndexer(ctx context.Context, s Store, opts ListOptionIndexerOp
 }
 
 func (l *ListOptionIndexer) GetLatestResourceVersion() []string {
-	var latestRV []string
-
-	l.lock.RLock()
-	latestRV = []string{l.latestRV}
-	l.lock.RUnlock()
-
-	return latestRV
+	return []string{l.latestResourceVersion()}
 }
 
 func (l *ListOptionIndexer) Watch(ctx context.Context, opts WatchOptions, eventsCh chan<- watch.Event) error {
@@ -301,13 +298,37 @@ func (l *ListOptionIndexer) Watch(ctx context.Context, opts WatchOptions, events
 		found := r.Rewind(func(v *event) bool {
 			return v.Object.GetResourceVersion() == targetRV
 		})
-		if !found {
+		switch {
+		case found:
+			// Discard the target object, as that's actually the last known resource version, we need to send the following ones
+			if _, err := r.Read(ctx); err != nil {
+				return err
+			}
+		case l.isCollectionResourceVersion(targetRV):
+			// targetRV is not itself an event in the log but is at or above the
+			// collection resourceVersion recorded by the last full relist
+			// (Store.Replace). list results advertise that collection revision
+			// (see latestResourceVersion), so a client that lists and then
+			// watches at the advertised revision lands here. The client is
+			// caught up, so rewind to the most recent event at or below targetRV
+			// and stream everything after it (the post-relist changes) instead
+			// of failing with ErrTooOld. See rancher/rancher#56187.
+			found = r.Rewind(func(v *event) bool {
+				return resourceVersionAtOrBelow(v.Object.GetResourceVersion(), targetRV)
+			})
+			if found {
+				if _, err := r.Read(ctx); err != nil {
+					return err
+				}
+			} else if !l.eventLog.IsEmpty() {
+				// The log holds only events newer than targetRV: the relist
+				// burst was evicted, so the client is genuinely too far behind.
+				return ErrTooOld
+			}
+			// else: the log is empty, so there is nothing to replay. The reader
+			// is already positioned at the tip and will stream future events.
+		default:
 			return ErrTooOld
-		}
-
-		// Discard the target object, as that's actually the last known resource version, we need to send the following ones
-		if _, err := r.Read(ctx); err != nil {
-			return err
 		}
 	}
 
@@ -361,16 +382,8 @@ func (l *ListOptionIndexer) notifyEventModified(key string, obj any, _ db.TxClie
 	return l.notifyEvent(watch.Modified, oldObj, obj)
 }
 
-func (l *ListOptionIndexer) notifyEventDeleted(key string, obj any, _ db.TxClient) error {
-	oldObj, exists, err := l.GetByKey(key)
-	if err != nil {
-		return fmt.Errorf("error getting old object: %w", err)
-	}
-
-	if !exists {
-		return fmt.Errorf("old object %q should be in store but was not", key)
-	}
-	return l.notifyEvent(watch.Deleted, oldObj, obj)
+func (l *ListOptionIndexer) notifyEventDeleted(_ string, obj any, _ db.TxClient) error {
+	return l.notifyEvent(watch.Deleted, obj, obj)
 }
 
 func (l *ListOptionIndexer) notifyEvent(eventType watch.EventType, old any, current any) error {
@@ -414,16 +427,10 @@ func (l *ListOptionIndexer) addIndexFields(key string, obj any, tx db.TxClient) 
 		return fmt.Errorf("expected unstructured.Unstructured, got %T", obj)
 	}
 
-	args := []any{key}
+	args := make([]any, 0, len(l.orderedFields)+1)
+	args = append(args, key)
 
-	for _, actualColumnName := range l.uniqueColumns {
-		var field IndexedField
-		for _, mapKey := range l.columnOrder {
-			if l.indexedFields[mapKey].ColumnName() == actualColumnName {
-				field = l.indexedFields[mapKey]
-				break
-			}
-		}
+	for _, field := range l.orderedFields {
 		value, err := field.GetValue(unstrObj)
 		if err != nil {
 			logrus.Errorf("cannot index object of type [%s] with key [%s] for indexer [%s]: %v", l.GetType().String(), key, l.GetName(), err)
@@ -901,11 +908,7 @@ func (l *ListOptionIndexer) executeQuery(ctx context.Context, queryInfo *QueryIn
 		continueToken = fmt.Sprintf("%d", offset+limit)
 	}
 
-	l.lock.RLock()
-	latestRV := l.latestRV
-	l.lock.RUnlock()
-
-	return toUnstructuredList(items, latestRV), total, continueToken, nil
+	return toUnstructuredList(items, l.latestResourceVersion()), total, continueToken, nil
 }
 
 func logLongQuery(elapsed time.Duration, query string, params []any) {

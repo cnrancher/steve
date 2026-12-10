@@ -212,16 +212,7 @@ func (s *Store) updateExternalInfo(tx db.TxClient, key string, externalUpdateInf
 	for _, labelDep := range externalUpdateInfo.ExternalLabelDependencies {
 		rawGetStmt := labelDep.Query()
 
-		getStmt, err := s.Prepare(rawGetStmt)
-		if err != nil {
-			if !isDBError(err) {
-				logrus.Infof("Error preparing statement for table %s, key %s: %v", labelDep.TargetGVK, key, err)
-			}
-			continue
-		}
-
-		rows, err := s.QueryForRows(s.ctx, getStmt)
-		getStmt.Close()
+		rows, err := tx.Query(s.ctx, rawGetStmt)
 		if err != nil {
 			if !isDBError(err) {
 				logrus.Infof("Error getting external info for table %s, key %s: %v", labelDep.TargetGVK, key, err)
@@ -239,20 +230,13 @@ func (s *Store) updateExternalInfo(tx db.TxClient, key string, externalUpdateInf
 		for _, innerResult := range result {
 			sourceKey := innerResult[0]
 			finalTargetValue := innerResult[1]
-			ignoreUpdate, err := s.overrideCheck(labelDep.TargetFinalFieldName, labelDep.SourceGVK, sourceKey, finalTargetValue)
+			ignoreUpdate, err := s.overrideCheck(tx, labelDep.TargetFinalFieldName, labelDep.SourceGVK, sourceKey, finalTargetValue)
 			if ignoreUpdate || err != nil {
 				continue
 			}
 			rawStmt := fmt.Sprintf(`UPDATE "%s_fields" SET "%s" = ? WHERE key = ?`,
 				labelDep.SourceGVK, labelDep.TargetFinalFieldName)
-			preparedStmt, err := s.Prepare(rawStmt)
-			if err != nil {
-				logrus.Infof("Error preparing %s: %s", rawStmt, err)
-				continue
-			}
-			_, err = tx.Stmt(preparedStmt).Exec(finalTargetValue, sourceKey)
-			preparedStmt.Close()
-			if err != nil {
+			if _, err := tx.Exec(rawStmt, finalTargetValue, sourceKey); err != nil {
 				logrus.Infof("Error running %s(%s, %s): %s", rawStmt, finalTargetValue, sourceKey, err)
 				continue
 			}
@@ -271,15 +255,7 @@ func (s *Store) updateExternalInfo(tx db.TxClient, key string, externalUpdateInf
 			nonLabelDep.TargetFinalFieldName)
 		// TODO: Try to fold the two blocks together
 
-		getStmt, err := s.Prepare(rawGetStmt)
-		if err != nil {
-			if !isDBError(err) {
-				logrus.Infof("Error preparing statement for table %s, key %s: %v", nonLabelDep.TargetGVK, key, err)
-			}
-			continue
-		}
-		rows, err := s.QueryForRows(s.ctx, getStmt)
-		getStmt.Close()
+		rows, err := tx.Query(s.ctx, rawGetStmt)
 		if err != nil {
 			if !isDBError(err) {
 				logrus.Infof("Error getting external info for table %s, key %s: %v", nonLabelDep.TargetGVK, key, err)
@@ -297,20 +273,13 @@ func (s *Store) updateExternalInfo(tx db.TxClient, key string, externalUpdateInf
 		for _, innerResult := range result {
 			sourceKey := innerResult[0]
 			finalTargetValue := innerResult[1]
-			ignoreUpdate, err := s.overrideCheck(nonLabelDep.TargetFinalFieldName, nonLabelDep.SourceGVK, sourceKey, finalTargetValue)
+			ignoreUpdate, err := s.overrideCheck(tx, nonLabelDep.TargetFinalFieldName, nonLabelDep.SourceGVK, sourceKey, finalTargetValue)
 			if ignoreUpdate || err != nil {
 				continue
 			}
 			rawStmt := fmt.Sprintf(`UPDATE "%s_fields" SET "%s" = ? WHERE key = ?`,
 				nonLabelDep.SourceGVK, nonLabelDep.TargetFinalFieldName)
-			preparedStmt, err := s.Prepare(rawStmt)
-			if err != nil {
-				logrus.Infof("Error preparing %s: %s", rawStmt, err)
-				continue
-			}
-			_, err = tx.Stmt(preparedStmt).Exec(finalTargetValue, sourceKey)
-			preparedStmt.Close()
-			if err != nil {
+			if _, err := tx.Exec(rawStmt, finalTargetValue, sourceKey); err != nil {
 				logrus.Infof("Error running %s(%s, %s): %s", rawStmt, finalTargetValue, sourceKey, err)
 				continue
 			}
@@ -326,16 +295,10 @@ func (s *Store) updateExternalInfo(tx db.TxClient, key string, externalUpdateInf
 }
 
 // If the new value will change a non-empty current value, return [true, error:nil]
-func (s *Store) overrideCheck(finalFieldName, sourceGVK, sourceKey, finalTargetValue string) (bool, error) {
+func (s *Store) overrideCheck(tx db.TxClient, finalFieldName, sourceGVK, sourceKey, finalTargetValue string) (bool, error) {
 	rawGetValueStmt := fmt.Sprintf(`SELECT f."%s" FROM  "%s_fields" f WHERE f.key = ?`,
 		finalFieldName, sourceGVK)
-	getValueStmt, err := s.Prepare(rawGetValueStmt)
-	if err != nil {
-		logrus.Debugf("Error preparing query to check field: %s", err)
-		return false, err
-	}
-	rows, err := s.QueryForRows(s.ctx, getValueStmt, sourceKey)
-	getValueStmt.Close()
+	rows, err := tx.Query(s.ctx, rawGetValueStmt, sourceKey)
 	if err != nil {
 		logrus.Debugf("Checking the field, got error %s", err)
 		return false, err
@@ -451,6 +414,17 @@ func (s *Store) Delete(obj any) error {
 	if err != nil {
 		return err
 	}
+	if t, ok := obj.(cache.DeletedFinalStateUnknown); ok {
+		obj = t.Obj
+	}
+	if obj == nil {
+		// Tombstone with no payload. DeltaFIFO.Replace synthesizes these
+		// when its knownObjects lookup failed during a re-list — and that
+		// knownObjects is this same Store. There's nothing to delete and
+		// nothing to hand the after-delete hooks.
+		logrus.Warnf("Store.Delete for type %v: tombstone with no payload for key %q; skipping", s.name, key)
+		return nil
+	}
 	err = s.deleteByKey(key, obj)
 	if err != nil {
 		log.Errorf("Error in Store.Delete for type %v: %v", s.name, err)
@@ -503,29 +477,39 @@ func (s *Store) Get(obj any) (item any, exists bool, err error) {
 
 // Replace will delete the contents of the Store, using instead the given list
 func (s *Store) Replace(objects []any, resourceVersion string) error {
-	objectMap := map[string]any{}
-
+	// Preserve the order of the incoming list. The informer's ListWatch sorts a
+	// relist by ascending resourceVersion so that watchers derived from this
+	// Store observe changes in a consistent, monotonic order. Iterating a map
+	// here would shuffle that order and emit watch events (and their revisions)
+	// out of order. See rancher/rancher#56187.
+	keys := make([]string, 0, len(objects))
+	objectMap := make(map[string]any, len(objects))
 	for _, object := range objects {
 		key, err := s.keyFunc(object)
 		if err != nil {
 			return err
 		}
+		if _, exists := objectMap[key]; !exists {
+			keys = append(keys, key)
+		}
 		objectMap[key] = object
 	}
-	err := s.replaceByKey(objectMap)
+	err := s.replaceByKey(keys, objectMap)
 	if err != nil {
 		log.Errorf("Error in Store.Replace for type %v: %v", s.name, err)
 		return err
 	}
 	s.setLastSyncRV(resourceVersion)
-	for key := range objectMap {
+	for _, key := range keys {
 		s.checkUpdateExternalInfo(key)
 	}
 	return nil
 }
 
-// replaceByKey will delete the contents of the Store, using instead the given key to obj map
-func (s *Store) replaceByKey(objects map[string]any) error {
+// replaceByKey will delete the contents of the Store, using instead the given key to obj map.
+// keys determines the order in which objects are re-added (and in which their after-add
+// hooks, including watch-event notifications, fire).
+func (s *Store) replaceByKey(keys []string, objects map[string]any) error {
 	serializedObjects := make(map[string]db.SerializedObject, len(objects))
 	for key, value := range objects {
 		serialized, err := s.Serialize(value, s.shouldEncrypt)
@@ -543,7 +527,8 @@ func (s *Store) replaceByKey(objects map[string]any) error {
 			return err
 		}
 
-		for key, obj := range objects {
+		for _, key := range keys {
+			obj := objects[key]
 			if err := s.Upsert(txC, s.upsertStmt, key, serializedObjects[key]); err != nil {
 				return err
 			}
